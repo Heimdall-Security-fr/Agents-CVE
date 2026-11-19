@@ -67,17 +67,34 @@ except ImportError:
     _HAS_PACKAGING = False
 
 def _parse_ver(s: str):
-    """Parse a version string, returning a packaging.Version or None on failure."""
+    """Parse a version string, returning a packaging.Version or None on failure.
+
+    Gère les versions de paquets Debian/Ubuntu/RPM : époque (« 2:8.2.3995 »),
+    révision de distribution (« 1.2.3-1ubuntu0.2 ») et ajout aval
+    (« 2.76.3+ubuntu22.04.1 »). On ne compare aux CVE que la VERSION AMONT (le
+    préfixe numérique pointé) : « 2.76.3+ubuntu22.04.1 » → 2.76.3. Sans cela la
+    chaîne complète est illisible et TOUTES les CVE du produit remontaient, même
+    celles corrigées dans des versions bien antérieures.
+    """
     if not _HAS_PACKAGING or not s:
         return None
     s = str(s).strip()
-    # Remove known non-numeric suffixes: .windows.1, -win64, -alpha, etc.
+    # Époque Debian/RPM : « 2:8.2.3995 » → « 8.2.3995 »
+    s = re.sub(r'^\d+:', '', s)
+    # Suffixes textuels connus : .windows.1, -win64, -alpha, etc.
     s = re.sub(r'[._-](windows|win|linux|macos|osx|alpha|beta|rc|git|build|release)\b.*',
                '', s, flags=re.IGNORECASE)
-    # Strip leading operators that might sneak in
+    # Opérateurs qui se seraient glissés en tête
     s = re.sub(r'^[<>=!]+', '', s).strip()
-    # Keep only digits and dots
-    s = re.sub(r'[^0-9.]', '.', s).strip('.')
+    # Version amont = préfixe numérique pointé en tête. S'arrête naturellement à la
+    # révision Debian (« -1ubuntu… ») et à l'ajout aval (« +ubuntu… », « ~bpo… »).
+    m = re.match(r'\d+(?:\.\d+)*', s)
+    if m:
+        s = m.group(0)
+    else:
+        # Pas de préfixe numérique (« v1.2.3 », « r12 »…) : nettoyage générique
+        s = re.sub(r'[^0-9.]', '.', s)
+        s = re.sub(r'\.+', '.', s).strip('.')
     if not s:
         return None
     try:
