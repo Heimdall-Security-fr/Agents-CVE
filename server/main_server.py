@@ -920,15 +920,24 @@ def _eval_rule(rule: dict, compliance: dict, os_str: str) -> dict:
     return {**base, "status": "pass" if passed else "fail", "actual_value": actual}
 
 # ─── Dashboard auth helpers ───────────────────────────────────────────────────
+def _bcrypt_input(pw: str) -> bytes:
+    """bcrypt ne lit que 72 octets ; depuis bcrypt 5 il lève une erreur au-delà.
+    On tronque comme le faisaient les versions précédentes : les hachés existants
+    restent valides et une longue phrase de passe ne provoque plus d'erreur 500."""
+    return pw.encode()[:72]
+
 def _hash_pw(pw: str) -> str:
     if _HAS_BCRYPT:
-        return _bcrypt.hashpw(pw.encode(), _bcrypt.gensalt()).decode()
+        return _bcrypt.hashpw(_bcrypt_input(pw), _bcrypt.gensalt()).decode()
     import hashlib
     return "sha256:" + hashlib.sha256(pw.encode()).hexdigest()
 
 def _check_pw(pw: str, hashed: str) -> bool:
     if _HAS_BCRYPT and not hashed.startswith("sha256:"):
-        return _bcrypt.checkpw(pw.encode(), hashed.encode())
+        try:
+            return _bcrypt.checkpw(_bcrypt_input(pw), hashed.encode())
+        except ValueError:          # haché corrompu en base
+            return False
     import hashlib
     return hashed == "sha256:" + hashlib.sha256(pw.encode()).hexdigest()
 
@@ -1750,9 +1759,10 @@ def _daily_cve_scheduler():
             _cve_rescan_lock.release()
 
 @app.route('/api/agents', methods=['GET'])
+@require_dashboard_auth
 def list_agents():
     # log_tail exclu : peut contenir des chemins/IP internes, servi séparément
-    # (endpoint authentifié dédié) — cette route n'est pas protégée par un rôle.
+    # par /logs, réservé à certains rôles.
     with db_lock:
         agents = list(mongo.db.agents.find({}, {"_id": 0, "log_tail": 0, "notify_known": 0}))
     for a in agents:
@@ -1766,6 +1776,7 @@ def list_agents():
     return jsonify([_clean(a) for a in agents])
 
 @app.route('/api/agents/<hostname>', methods=['GET'])
+@require_dashboard_auth
 def get_agent(hostname):
     with db_lock:
         agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "log_tail": 0, "notify_known": 0})
@@ -1796,6 +1807,7 @@ def agent_logs(hostname):
     }))
 
 @app.route('/api/agents/<hostname>/history', methods=['GET'])
+@require_dashboard_auth
 def agent_history(hostname):
     with db_lock:
         reports = list(mongo.db.agent_reports.find(
@@ -1818,6 +1830,7 @@ def agent_inventory(hostname):
 
 # ─── Suppressions CVE ─────────────────────────────────────────────────────────
 @app.route('/api/agents/<hostname>/suppress', methods=['GET'])
+@require_dashboard_auth
 def list_suppressions(hostname):
     with db_lock:
         docs = list(mongo.db.suppressed_cves.find(
@@ -1826,7 +1839,7 @@ def list_suppressions(hostname):
     return jsonify([_clean(d) for d in docs])
 
 @app.route('/api/agents/<hostname>/suppress', methods=['POST'])
-@require_agent_token
+@require_role("admin")
 def add_suppression(hostname):
     data    = request.get_json(silent=True) or {}
     cve_id  = str(data.get("cve_id",  "")).strip()
@@ -1845,7 +1858,7 @@ def add_suppression(hostname):
     return jsonify({"status": "ok"}), 201
 
 @app.route('/api/agents/<hostname>/suppress', methods=['DELETE'])
-@require_agent_token
+@require_role("admin")
 def remove_suppression(hostname):
     data    = request.get_json(silent=True) or {}
     cve_id  = str(data.get("cve_id",  "")).strip()
@@ -1858,6 +1871,7 @@ def remove_suppression(hostname):
 
 # ─── Détail logiciels d'un agent ─────────────────────────────────────────────
 @app.route('/api/agents/<hostname>/software', methods=['GET'])
+@require_dashboard_auth
 def agent_software(hostname):
     """Retourne la liste enrichie des logiciels de l'agent avec les CVE associées."""
     with db_lock:
@@ -2236,7 +2250,9 @@ def agent_version_info():
     """Retourne la version courante de l'agent — utilisé pour l'auto-update."""
     return jsonify({
         "version":      AGENT_VERSION,
-        "download_url": f"http://{SERVER_PUBLIC_HOST}:{SERVER_PUBLIC_PORT}/api/download/agent/windows/exe",
+        # Construite depuis l'adresse que l'agent vient d'utiliser (HTTPS et reverse
+        # proxy compris) : SERVER_PUBLIC_HOST/PORT peuvent ne pas être joignables par lui.
+        "download_url": f"{_public_scheme()}://{request.host}/api/download/agent/windows/exe",
     })
 
 def _public_scheme() -> str:
@@ -2336,6 +2352,7 @@ def ping():
     return jsonify({"status": "ok", "server": SERVER_PUBLIC_HOST, "port": SERVER_PUBLIC_PORT})
 
 @app.route('/api/server-info', methods=['GET'])
+@require_dashboard_auth
 def server_info():
     """Retourne les infos publiques du serveur (sans le token)."""
     return jsonify({"host": SERVER_PUBLIC_HOST, "port": SERVER_PUBLIC_PORT,
@@ -2368,6 +2385,7 @@ def root_redirect():
     return redirect('/admin/', code=302)
 
 @app.route('/api/stats', methods=['GET'])
+@require_dashboard_auth
 def stats():
     """Agrégat global du parc — fait en un seul pipeline MongoDB ($facet)
     au lieu d'un scan + itération Python sur tous les agents."""
@@ -2524,15 +2542,85 @@ def auth_setup():
     token = _create_dashboard_token(doc)
     return jsonify({"token": token, "email": email, "role": "admin"}), 201
 
+# ─── Limite d'essais de connexion ─────────────────────────────────────────────
+# En mémoire : le serveur tourne dans un seul processus. Deux compteurs :
+#   - par (IP, e-mail) : 5 échecs en 15 min → 15 min de blocage (devinette d'un mot de passe) ;
+#   - par IP : 30 échecs en 15 min (essai d'un même mot de passe sur beaucoup de comptes).
+# Le compteur par IP est volontairement large : derrière un reverse proxy toutes les
+# requêtes ont la même IP, et quelques fautes de frappe ne doivent bloquer personne.
+LOGIN_WINDOW          = 15 * 60
+LOGIN_MAX_PER_ACCOUNT = 5
+LOGIN_MAX_PER_IP      = 30
+_login_failures: dict = {}          # clé → liste d'horodatages d'échecs
+_login_lock = threading.Lock()
+_DUMMY_PW_HASH = None               # haché factice : même coût bcrypt pour un compte inconnu
+
+
+def _login_keys(email: str):
+    ip = request.remote_addr or "?"
+    return ("acct", ip, email), ("ip", ip)
+
+
+def _login_blocked_for(email: str, now: float = None) -> int:
+    """Secondes d'attente restantes avant un nouvel essai (0 = autorisé)."""
+    now = time.time() if now is None else now
+    wait = 0
+    with _login_lock:
+        for key, limit in zip(_login_keys(email), (LOGIN_MAX_PER_ACCOUNT, LOGIN_MAX_PER_IP)):
+            fails = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW]
+            if fails:
+                _login_failures[key] = fails
+            else:
+                _login_failures.pop(key, None)
+            if len(fails) >= limit:
+                wait = max(wait, int(fails[-limit] + LOGIN_WINDOW - now) + 1)
+    return wait
+
+
+def _login_record_failure(email: str):
+    now = time.time()
+    with _login_lock:
+        for key in _login_keys(email):
+            _login_failures.setdefault(key, []).append(now)
+        if len(_login_failures) > 10000:            # garde-fou mémoire
+            for k in [k for k, v in _login_failures.items() if now - v[-1] >= LOGIN_WINDOW]:
+                _login_failures.pop(k, None)
+
+
+def _login_record_success(email: str):
+    with _login_lock:
+        _login_failures.pop(_login_keys(email)[0], None)
+
+
+def _check_pw_constant_time(password: str, user) -> bool:
+    global _DUMMY_PW_HASH
+    if user:
+        return _check_pw(password, user.get("password_hash", ""))
+    if _DUMMY_PW_HASH is None:
+        _DUMMY_PW_HASH = _hash_pw(uuid.uuid4().hex)
+    _check_pw(password, _DUMMY_PW_HASH)
+    return False
+
+
 @app.route('/api/auth/login', methods=['POST'])
 def auth_login():
     data     = request.get_json(silent=True) or {}
-    email    = str(data.get("email", "")).strip().lower()
+    email    = str(data.get("email", "")).strip().lower()[:254]   # longueur max. d'une adresse
     password = str(data.get("password", "")).strip()
+    wait = _login_blocked_for(email)
+    if wait:
+        minutes = max(1, (wait + 59) // 60)
+        logger.warning(f"[AUTH] connexion refusée (trop d'essais) pour {email!r} depuis {request.remote_addr}")
+        resp = jsonify({"error": f"Trop de tentatives. Réessayez dans {minutes} min."})
+        resp.headers["Retry-After"] = str(wait)
+        return resp, 429
     with db_lock:
         user = mongo.db.dashboard_users.find_one({"email": email})
-    if not user or not _check_pw(password, user.get("password_hash", "")):
+    if not _check_pw_constant_time(password, user):
+        _login_record_failure(email)
+        logger.warning(f"[AUTH] échec de connexion pour {email!r} depuis {request.remote_addr}")
         return jsonify({"error": "Identifiants incorrects"}), 401
+    _login_record_success(email)
     token = _create_dashboard_token(user)
     return jsonify({"token": token, "email": user["email"], "role": user["role"]}), 200
 

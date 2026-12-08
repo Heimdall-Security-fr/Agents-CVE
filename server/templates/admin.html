@@ -716,7 +716,8 @@ async function api(path, opts) {
   const res = await fetch(path, Object.assign({}, opts, {
     headers: Object.assign({ 'Content-Type': 'application/json' }, t ? { Authorization: 'Bearer ' + t } : {}, opts.headers || {})
   }));
-  if (res.status === 401) { logout(); throw new Error('Session expirée'); }
+  // 401 sans session (mauvais mot de passe à la connexion) : afficher l'erreur du serveur
+  if (res.status === 401 && t) { logout(); throw new Error('Session expirée'); }
   const body = await res.json().catch(function(){ return {}; });
   if (!res.ok) throw new Error(body.error || 'HTTP ' + res.status);
   return body;

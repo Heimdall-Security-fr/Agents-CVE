@@ -523,8 +523,24 @@ Sur Windows, le menu de l'icône propose aussi *Voir les logs* (ouvre le fichier
 (borné niveau serveur : 200 lignes / 50 ko max, jamais conservé dans l'historique des
 rapports — uniquement le dernier snapshot). Depuis le dashboard, page *Serveurs*, le
 lien **📄 logs** sous chaque hôte ouvre ces logs pour déboguer sans accès SSH/RDP au
-poste. Réservé aux rôles admin/inspection — l'API `/api/agents/<hôte>/logs` n'est pas
-publique, contrairement à certains autres endpoints `/api/agents*` de ce serveur.
+poste. Réservé aux rôles admin/inspection (API `/api/agents/<hôte>/logs`).
+
+---
+
+## 🔐 Accès à l'API
+
+Toute route `/api/` exige soit une session du dashboard, soit le jeton agent. Seules
+la page de connexion et la création du premier administrateur sont publiques
+(`/api/config`, `/api/auth/setup-status`, `/api/auth/setup`, `/api/auth/login`).
+Le test `server/test_api_security.py` échoue si une nouvelle route oublie sa protection.
+
+- Ajouter ou retirer une exception de CVE (`/api/agents/<hôte>/suppress`) est réservé
+  au rôle admin : le jeton agent est commun à toutes les machines, une machine
+  compromise ne doit pas pouvoir masquer des CVE.
+- Connexion au dashboard : 5 échecs en 15 min pour un même compte depuis une même
+  adresse, ou 30 échecs depuis une même adresse, bloquent les essais 15 min
+  (réponse HTTP 429 avec `Retry-After`). Le temps de réponse est le même pour un
+  compte inexistant, pour ne pas révéler quels comptes existent.
 
 ---
 
