@@ -43,7 +43,10 @@ jobs:
 
   build:
     name: Construction (étage win-builder de server/Dockerfile)
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 (ubuntu-latest) refuse les sockets de Wine dans Docker
+    # (« wine: socket : Function not implemented ») ; 24.04 est proche des runners
+    # Gitea courants.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
