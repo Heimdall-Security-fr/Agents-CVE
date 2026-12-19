@@ -549,6 +549,53 @@ class InventoryUnavailable(RuntimeError):
     serveur croirait que tous les logiciels de la machine ont été désinstallés."""
 
 
+# ─── Clé propre à cette machine ───────────────────────────────────────────────
+# Délivrée par le serveur au premier rapport : avec elle, une autre machine qui
+# connaît le jeton commun ne peut plus parler au nom de celle-ci. Dans ProgramData
+# pour être partagée entre le service (SYSTEM) et l'icône (utilisateur), et pour
+# survivre à une réinstallation.
+_AGENT_KEY_FILE = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"),
+                               "HeimdallAgent", "agent.key")
+
+
+def _read_agent_key():
+    try:
+        with open(_AGENT_KEY_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _save_agent_key(key):
+    """En cas d'échec, le serveur garde la clé « en attente » et en redonnera une."""
+    try:
+        os.makedirs(os.path.dirname(_AGENT_KEY_FILE), exist_ok=True)
+        tmp = _AGENT_KEY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(key)
+        os.replace(tmp, _AGENT_KEY_FILE)
+        logger.info(f"Clé propre de la machine enregistrée ({_AGENT_KEY_FILE})")
+        return True
+    except OSError as e:
+        logger.warning(f"Clé de la machine non enregistrée ({_AGENT_KEY_FILE}) : {e}")
+        return False
+
+
+def _agent_headers(token):
+    headers = {"x-agent-token": token, "x-agent-enroll": "1"}
+    key = _read_agent_key()
+    if key:
+        headers["x-agent-key"] = key
+    return headers
+
+
+def _agent_key_refused(response):
+    try:
+        return (response.json() or {}).get("error") in ("agent_key_required", "agent_key_invalid")
+    except ValueError:
+        return False
+
+
 def collect_software():
     os_entry = _os_software_entry()
     registry = _registry_software()
@@ -904,7 +951,7 @@ def _collect_custom_rules() -> dict:
         r = requests.get(
             f"{_base_url(cfg)}/api/compliance/agent-rules",
             params={"os": "windows"},
-            headers={"x-agent-token": token},
+            headers=_agent_headers(token),
             timeout=10,
             verify=_tls_verify(cfg),
         )
@@ -2401,7 +2448,7 @@ class _Monitor:
         self.watch_at = time.time()
         try:
             r = requests.get(f"{_base_url(cfg)}/api/agents/{_hostname()}/watchlist",
-                             headers={"x-agent-token": cfg.get("main_server", "token", fallback="")},
+                             headers=_agent_headers(cfg.get("main_server", "token", fallback="")),
                              timeout=15, verify=_tls_verify(cfg))
             if r.ok:
                 data = r.json() or {}
@@ -2415,7 +2462,7 @@ class _Monitor:
 
     def load_yara_rules(self, cfg, version: str):
         r = requests.get(f"{_base_url(cfg)}/api/agents/{_hostname()}/yara-rules",
-                         headers={"x-agent-token": cfg.get("main_server", "token", fallback="")},
+                         headers=_agent_headers(cfg.get("main_server", "token", fallback="")),
                          timeout=30, verify=_tls_verify(cfg))
         r.raise_for_status()
         data = r.json() or {}
@@ -2440,7 +2487,7 @@ class _Monitor:
             return
         try:
             r = requests.post(f"{_base_url(cfg)}/api/agents/{_hostname()}/events", json={"events": queue[:100]},
-                              headers={"x-agent-token": cfg.get("main_server", "token", fallback="")},
+                              headers=_agent_headers(cfg.get("main_server", "token", fallback="")),
                               timeout=20, verify=_tls_verify(cfg))
             r.raise_for_status()
             sent = queue[:100]
@@ -2559,10 +2606,12 @@ def send_report(max_attempts: int = 6):
             # La corrélation CVE est effectuée par le serveur avant sa réponse.
             # Sur un poste avec beaucoup de logiciels, 30 s ne suffit pas et
             # provoquait un faux « serveur injoignable » malgré un rapport reçu.
-            resp = requests.post(url, json=payload, headers={"x-agent-token": token},
+            resp = requests.post(url, json=payload, headers=_agent_headers(token),
                                  timeout=(10, 300), verify=verify)
             resp.raise_for_status()
             data  = resp.json()
+            if isinstance(data, dict) and data.get("agent_key"):
+                _save_agent_key(str(data.pop("agent_key")))
             with state.lock:
                 state.connected  = True
                 # L'agent collecte et transmet uniquement. La qualification des
@@ -2586,6 +2635,12 @@ def send_report(max_attempts: int = 6):
             if 500 <= code < 600:
                 _set_status(f"❌ Erreur serveur HTTP {code} — retry {delay}s", connected=False)
                 logger.warning(f"HTTP {code} — retry")
+            elif _agent_key_refused(e.response):
+                _set_status("❌ Clé de la machine refusée — à réinitialiser dans le dashboard", connected=False)
+                logger.error("Le serveur refuse la clé de cette machine. Après une réinstallation ou si "
+                             "deux machines portent le même nom, un admin doit réinitialiser la clé "
+                             f"depuis le dashboard (page Serveurs). Fichier : {_AGENT_KEY_FILE}")
+                return None
             else:
                 _set_status(f"❌ HTTP {code} — vérifier la config", connected=False)
                 logger.error(f"HTTP {code}: {e.response.text[:200]}")
@@ -2668,7 +2723,7 @@ def send_heartbeat():
             f"{_base_url(cfg)}/api/agents/{_hostname()}/heartbeat",
             json={"os": "Windows", "release": _windows_release(),
                    "os_build": _os_build()},
-            headers={"x-agent-token": token},
+            headers=_agent_headers(token),
             timeout=5,
             verify=_tls_verify(cfg),
         )
@@ -2715,7 +2770,7 @@ def check_for_update(silent: bool = False) -> bool:
     try:
         r = requests.get(
             f"{base}/api/agent/version",
-            headers={"x-agent-token": token},
+            headers=_agent_headers(token),
             timeout=10,
             verify=_tls_verify(cfg),
         )
@@ -2795,7 +2850,7 @@ def _do_self_update(base: str, token: str, url: str):
         _set_status("⬇️  Téléchargement de la mise à jour…")
         resp = requests.get(
             download_url,
-            headers={"x-agent-token": token},
+            headers=_agent_headers(token),
             timeout=120,
             stream=True,
             verify=_tls_verify(),
@@ -3561,7 +3616,7 @@ class SetupWizard(tk.Toplevel):
         try:
             r = requests.get(
                 f"{'https' if use_https else 'http'}://{host}:{port}/api/ping",
-                headers={"x-agent-token": token},
+                headers=_agent_headers(token),
                 timeout=5,
                 verify=verify,
             )

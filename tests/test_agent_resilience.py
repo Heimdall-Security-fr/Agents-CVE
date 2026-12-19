@@ -135,5 +135,30 @@ class WindowsInventoryTests(unittest.TestCase):
             ns["collect_software"]()
 
 
+class AgentKeyStorageTests(unittest.TestCase):
+    def test_linux_key_is_saved_privately_and_sent(self):
+        import configparser, platform, stat, tempfile
+        tmp = tempfile.mkdtemp()
+        ns = _extract(LINUX, {"_agent_key_path", "_read_agent_key", "_save_agent_key", "_agent_headers"},
+                      {"platform": platform})
+        ns["_agent_key_path"] = lambda: os.path.join(tmp, "sub", "agent.key")
+        cfg = configparser.ConfigParser()
+        cfg.read_dict({"main_server": {"token": "t" * 40}})
+        self.assertNotIn("x-agent-key", ns["_agent_headers"](cfg))
+        self.assertEqual(ns["_agent_headers"](cfg)["x-agent-enroll"], "1")
+        self.assertTrue(ns["_save_agent_key"]("cle-secrete"))
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(tmp, "sub", "agent.key")).st_mode), 0o600)
+        self.assertEqual(ns["_agent_headers"](cfg)["x-agent-key"], "cle-secrete")
+
+    def test_windows_headers_carry_the_key(self):
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        ns = _extract(WINDOWS, {"_read_agent_key", "_save_agent_key", "_agent_headers"},
+                      {"_AGENT_KEY_FILE": os.path.join(tmp, "HeimdallAgent", "agent.key")})
+        self.assertEqual(ns["_agent_headers"]("tok"), {"x-agent-token": "tok", "x-agent-enroll": "1"})
+        self.assertTrue(ns["_save_agent_key"]("k1"))
+        self.assertEqual(ns["_agent_headers"]("tok")["x-agent-key"], "k1")
+
+
 if __name__ == "__main__":
     unittest.main()

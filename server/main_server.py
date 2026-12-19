@@ -1022,6 +1022,90 @@ def require_agent_token(f):
         return f(*args, **kwargs)
     return decorated
 
+# ─── Clé propre à chaque agent ────────────────────────────────────────────────
+# Le jeton AGENT_AUTH_TOKEN est commun à tout le parc : seul, il permettrait à une
+# machine compromise d'envoyer des rapports au nom de n'importe quelle autre.
+# Chaque agent récent reçoit donc une clé qui lui est propre (enrôlement) :
+#   1. le rapport d'un agent qui envoie « x-agent-enroll: 1 » sans clé valide reçoit
+#      une clé, enregistrée côté serveur comme « en attente » ;
+#   2. dès que l'agent présente cette clé, elle devient obligatoire pour ce nom
+#      d'hôte : sans elle, rapports, heartbeats et événements sont refusés.
+# L'étape « en attente » évite de bloquer un agent qui n'aurait jamais reçu sa clé
+# (réponse perdue sur un délai dépassé) : il en redemande simplement une autre.
+# Les anciens agents (sans enrôlement) continuent avec le seul jeton commun.
+# Un admin peut réinitialiser la clé (réinstallation, machine remplacée).
+AGENT_KEY_HEADER    = "x-agent-key"
+AGENT_ENROLL_HEADER = "x-agent-enroll"
+
+
+def _agent_key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _agent_key_state(doc) -> str:
+    state = (doc or {}).get("agent_key") or {}
+    return "active" if state.get("hash") else ("pending" if state.get("pending_hash") else "none")
+
+
+def _agent_key_error(hostname: str):
+    """None si la requête peut parler au nom de `hostname`, sinon le code d'erreur."""
+    with db_lock:
+        doc = mongo.db.agents.find_one({"hostname": hostname}, {"agent_key": 1})
+    state = (doc or {}).get("agent_key") or {}
+    presented = request.headers.get(AGENT_KEY_HEADER, "")
+    phash = _agent_key_hash(presented) if presented else ""
+    if state.get("hash"):
+        if phash and hmac.compare_digest(phash, state["hash"]):
+            return None
+        return "agent_key_invalid" if presented else "agent_key_required"
+    if phash and state.get("pending_hash") and hmac.compare_digest(phash, state["pending_hash"]):
+        with db_lock:       # première utilisation : la clé devient obligatoire
+            mongo.db.agents.update_one(
+                {"hostname": hostname, "agent_key.pending_hash": state["pending_hash"]},
+                {"$set": {"agent_key.hash": state["pending_hash"],
+                          "agent_key.activated_at": datetime.utcnow()},
+                 "$unset": {"agent_key.pending_hash": ""}})
+        logger.info(f"[AGENT KEY] {hostname} : clé propre activée")
+    return None
+
+
+def _issue_agent_key(hostname: str):
+    """Clé « en attente » pour un agent qui la demande et n'en a pas de valide."""
+    if request.headers.get(AGENT_ENROLL_HEADER) != "1":
+        return None
+    with db_lock:
+        doc = mongo.db.agents.find_one({"hostname": hostname}, {"agent_key": 1})
+    if _agent_key_state(doc) == "active":
+        return None
+    key = secrets.token_urlsafe(32)
+    with db_lock:
+        mongo.db.agents.update_one(
+            {"hostname": hostname},
+            {"$set": {"agent_key.pending_hash": _agent_key_hash(key),
+                      "agent_key.issued_at": datetime.utcnow()}}, upsert=True)
+    logger.info(f"[AGENT KEY] {hostname} : clé propre délivrée (en attente de première utilisation)")
+    return key
+
+
+def require_agent_identity(f):
+    """À placer après @require_agent_token sur les routes liées à un hôte (nom d'hôte
+    dans l'URL, ou dans le corps JSON pour le rapport)."""
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        hostname = kwargs.get("hostname")
+        if hostname is None:
+            hostname = str((request.get_json(silent=True) or {}).get("hostname", "Unknown"))
+        err = _agent_key_error(hostname)
+        if err:
+            logger.warning(f"[AGENT KEY] {hostname} : requête refusée ({err}) depuis {request.remote_addr}")
+            return jsonify({"error": err,
+                            "message": "Clé d'agent absente ou incorrecte pour cette machine. "
+                                       "Après une réinstallation, un admin doit réinitialiser "
+                                       "la clé depuis le dashboard (page Serveurs)."}), 401
+        return f(*args, **kwargs)
+    return decorated
+
+
 DEPLOY_ROLES = ("admin", "deployment")
 
 def require_admin_or_agent_token(f):
@@ -1315,6 +1399,136 @@ def correlate_vulnerabilities(software_list, cve_api_key: str = "", os_build: st
             })
     return (vulns, complete) if return_status else vulns
 
+# ─── Correctifs des distributions (Debian / Ubuntu) ──────────────────────────
+# Debian et Ubuntu corrigent souvent une faille en gardant la version d'origine du
+# logiciel (rétroportage) : « openssl 3.0.2-0ubuntu1.18 » reste « 3.0.2 » pour la
+# NVD, qui la déclare donc vulnérable à des CVE déjà corrigées par Ubuntu.
+# OSV.dev publie les données des équipes de sécurité Debian et Ubuntu. Pour un
+# paquet donné, on lui demande les CVE qu'il connaît, puis celles qui touchent la
+# version installée : une CVE connue de la distribution mais qui ne touche plus
+# cette version est corrigée par elle, et n'est plus affichée.
+# Dans le doute (distribution inconnue, OSV injoignable, réponse incomplète, CVE
+# inconnue de la distribution), la CVE reste affichée.
+OSV_DISTRO_CHECK = os.getenv("OSV_DISTRO_CHECK", "1").lower() not in ("0", "false", "no", "non")
+OSV_API_URL      = os.getenv("OSV_API_URL", "https://api.osv.dev/v1/querybatch")
+_OSV_CACHE_TTL   = timedelta(hours=24)
+_osv_down_until  = 0.0
+_OSV_CVE_IN_ID   = re.compile(r"^(?:UBUNTU|DEBIAN)-(CVE-\d{4}-\d+)$")
+
+
+def _sanitize_distro(raw):
+    """/etc/os-release de l'agent (entrée non fiable)."""
+    if not isinstance(raw, dict):
+        return None
+    did = str(raw.get("id", "")).strip().lower()
+    vid = str(raw.get("version_id", "")).strip()
+    if not re.fullmatch(r"[a-z0-9._-]{1,32}", did) or not re.fullmatch(r"[0-9][0-9.]{0,9}", vid):
+        return None
+    return {"id": did, "version_id": vid, "version": str(raw.get("version", ""))[:64]}
+
+
+def _osv_ecosystem(distro):
+    if not distro:
+        return None
+    did, vid = distro.get("id"), distro.get("version_id", "")
+    if did == "ubuntu" and re.fullmatch(r"\d{2}\.\d{2}", vid):
+        return f"Ubuntu:{vid}:LTS" if "LTS" in distro.get("version", "") else f"Ubuntu:{vid}"
+    if did == "debian":
+        return f"Debian:{vid.split('.')[0]}"
+    return None
+
+
+def _osv_cves(result):
+    """(CVE, complet) depuis un résultat querybatch ; « complet » est faux s'il
+    reste des pages : on ne peut alors rien conclure d'une absence."""
+    ids = {m.group(1) for v in (result or {}).get("vulns", []) or []
+           for m in [_OSV_CVE_IN_ID.match(str(v.get("id", "")))] if m}
+    return ids, not (result or {}).get("next_page_token")
+
+
+def _osv_package_states(ecosystem, packages):
+    """{(nom, version): {"known": set, "affecting": set, "complete": bool}} pour des
+    paquets source ; {} si OSV est injoignable (rien n'est alors masqué)."""
+    global _osv_down_until
+    states, missing = {}, []
+    now = datetime.utcnow()
+    for name, version in packages:
+        doc = mongo.db.osv_cache.find_one({"_id": f"{ecosystem}|{name}|{version}"})
+        if doc and now - doc.get("fetched_at", datetime.min) < _OSV_CACHE_TTL:
+            states[(name, version)] = {"known": set(doc["known"]), "affecting": set(doc["affecting"]),
+                                       "complete": doc["complete"]}
+        else:
+            missing.append((name, version))
+    if missing and time.time() >= _osv_down_until:
+        for i in range(0, len(missing), 400):                 # 2 requêtes par paquet, 1000 max
+            chunk = missing[i:i + 400]
+            queries = []
+            for name, version in chunk:
+                pkg = {"name": name, "ecosystem": ecosystem}
+                queries += [{"package": pkg}, {"package": pkg, "version": version}]
+            try:
+                r = requests.post(OSV_API_URL, json={"queries": queries}, timeout=30)
+                r.raise_for_status()
+                results = r.json().get("results", [])
+                if len(results) != len(queries):
+                    raise ValueError("réponse OSV incomplète")
+            except Exception as e:
+                _osv_down_until = time.time() + 3600
+                logger.warning(f"[OSV] Injoignable ({str(e)[:120]}) : correctifs des distributions "
+                               f"non vérifiés pendant 1 h, toutes les CVE restent affichées.")
+                break
+            for j, (name, version) in enumerate(chunk):
+                known, known_complete = _osv_cves(results[2 * j])
+                affecting, aff_complete = _osv_cves(results[2 * j + 1])
+                state = {"known": known, "affecting": affecting, "complete": aff_complete}
+                states[(name, version)] = state
+                mongo.db.osv_cache.replace_one(
+                    {"_id": f"{ecosystem}|{name}|{version}"},
+                    {"known": sorted(known), "affecting": sorted(affecting),
+                     "complete": aff_complete, "fetched_at": now}, upsert=True)
+    return states
+
+
+def _drop_distro_fixed(vulns, software_list, distro):
+    """Retire des CVE remontées celles que Debian/Ubuntu ont corrigées dans la
+    version installée. Renvoie (vulns, [{"product", "cve_id"}…] retirées)."""
+    ecosystem = _osv_ecosystem(distro) if OSV_DISTRO_CHECK else None
+    if not ecosystem or not vulns:
+        return vulns, []
+    source_of = {}
+    for sw in software_list or []:
+        if isinstance(sw, dict) and sw.get("product") and sw.get("version"):
+            source_of[(sw["product"], sw["version"])] = (str(sw.get("source") or sw["product"]),
+                                                         str(sw.get("source_version") or sw["version"]))
+    wanted = {source_of[(v.get("product"), v.get("version"))] for v in vulns
+              if (v.get("product"), v.get("version")) in source_of}
+    if not wanted:
+        return vulns, []
+    states = _osv_package_states(ecosystem, sorted(wanted))
+    kept, dropped = [], []
+    for v in vulns:
+        state = states.get(source_of.get((v.get("product"), v.get("version"))))
+        if not state or not state["complete"]:
+            kept.append(v)
+            continue
+        cves = []
+        for c in v.get("cves", []):
+            cid = c.get("cve_id")
+            if cid in state["known"] and cid not in state["affecting"]:
+                dropped.append({"product": v.get("product"), "cve_id": cid})
+            else:
+                cves.append(c)
+        if cves:
+            v = dict(v, cves=cves, cves_count=len(cves),
+                     critical=sum(1 for c in cves if float(c.get("cvss_score") or 0) >= 9.0),
+                     high=sum(1 for c in cves if 7.0 <= float(c.get("cvss_score") or 0) < 9.0),
+                     epss_max=max((float(c.get("epss_score") or 0) for c in cves), default=0))
+            kept.append(v)
+    if dropped:
+        logger.info(f"[OSV] {len(dropped)} CVE corrigée(s) par la distribution ({ecosystem}) masquée(s)")
+    return kept, dropped
+
+
 # ─── Logs locaux des agents (debug centralisé) ────────────────────────────────
 _LOG_TAIL_MAX_LINES = 200
 _LOG_TAIL_MAX_CHARS = 50_000  # borne dure — entrée non fiable, un agent ne doit pas pouvoir gonfler Mongo
@@ -1371,6 +1585,7 @@ PORT_SERVICES = {21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: 
 # ─── Endpoints agents ─────────────────────────────────────────────────────────
 @app.route('/api/agents/report', methods=['POST'])
 @require_agent_token
+@require_agent_identity
 def agent_report():
     data = request.get_json(silent=True) or {}
     hostname = data.get("hostname", "Unknown")
@@ -1407,6 +1622,8 @@ def agent_report():
     vulns, cve_complete = correlate_vulnerabilities(software_list, cve_api_key, os_build,
                                                      return_status=True, hostname=hostname,
                                                      status=scan_status)
+    distro = _sanitize_distro(data.get("distro"))
+    vulns, distro_fixed = _drop_distro_fixed(vulns, software_list, distro)
     # Chaque rapport est déjà une sauvegarde complète dans agent_reports. On
     # calcule aussi l'écart avec le dernier inventaire pour signaler tout ajout.
     existing_agent = mongo.db.agents.find_one({"hostname": hostname},
@@ -1457,6 +1674,8 @@ def agent_report():
         "logged_users":     logged_users,
         "compliance":       compliance,
         "inventory_changes": inventory_changes,
+        "distro":           distro,
+        "distro_fixed_cves": distro_fixed[:500],
         "cve_scan_status":  "complete" if cve_complete else "deferred",
         "cve_scan_deferred": not cve_complete,
         "cve_scan_reason":  None if cve_complete else scan_status.get("reason"),
@@ -1510,6 +1729,9 @@ def agent_report():
     _track_cve_scan_health(hostname, cve_complete, scan_status.get("reason"))
 
     report.pop("_id", None)
+    new_key = _issue_agent_key(hostname)
+    if new_key:
+        report["agent_key"] = new_key
     shown_count = retained_vuln_count if retained_vuln_count is not None else cves_total
     suffix = " (previous result retained)" if retained_vuln_count is not None else ""
     logger.info(f"[RAPPORT] {hostname}: {shown_count} CVEs displayed, {len(open_ports)} open ports{suffix}")
@@ -1517,6 +1739,7 @@ def agent_report():
 
 @app.route('/api/agents/<hostname>/heartbeat', methods=['POST'])
 @require_agent_token
+@require_agent_identity
 def agent_heartbeat(hostname):
     """Heartbeat léger — met à jour la présence de l'agent sans analyse complète."""
     data = request.get_json(silent=True) or {}
@@ -1538,6 +1761,18 @@ def agent_heartbeat(hostname):
     return jsonify({"status": "ok", "ts": now.isoformat(),
                     "refresh_updates": bool((before or {}).get("refresh_updates_requested"))}), 200
 
+@app.route('/api/agents/<hostname>/reset-key', methods=['POST'])
+@require_role("admin")
+def reset_agent_key(hostname):
+    """Oublie la clé propre de l'agent : à utiliser après une réinstallation ou un
+    remplacement de machine. Au rapport suivant, l'agent en reçoit une nouvelle."""
+    with db_lock:
+        res = mongo.db.agents.update_one({"hostname": hostname}, {"$unset": {"agent_key": ""}})
+    if not res.matched_count:
+        return {"error": "Agent not found"}, 404
+    logger.info(f"[AGENT KEY] {hostname} : clé réinitialisée par {request.dashboard_user['email']}")
+    return jsonify({"status": "ok"}), 200
+
 @app.route('/api/agents/<hostname>/refresh-updates', methods=['POST'])
 @require_role("admin")
 def request_updates_refresh(hostname):
@@ -1558,7 +1793,7 @@ def _manual_cve_rescan(hostname: str | None = None):
     try:
         query = {"hostname": hostname} if hostname else {}
         agents = list(mongo.db.agents.find(
-            query, {"hostname": 1, "software": 1, "os_build": 1, "cve_last_checked_at": 1,
+            query, {"hostname": 1, "software": 1, "os_build": 1, "cve_last_checked_at": 1, "distro": 1,
                     "notify_known": 1, "vulnerabilities.product": 1, "vulnerabilities.name": 1,
                     "vulnerabilities.cves.cve_id": 1, "vulnerabilities.cves.epss_score": 1}))
         agents.sort(key=lambda a: (a.get("cve_last_checked_at") is not None,
@@ -1571,8 +1806,10 @@ def _manual_cve_rescan(hostname: str | None = None):
                                                         agent.get("os_build", ""), return_status=True,
                                                         hostname=agent.get("hostname", ""),
                                                         status=scan_status)
+            vulns, distro_fixed = _drop_distro_fixed(vulns, agent.get("software") or [], agent.get("distro"))
             update = {
                 "vulnerabilities": vulns,
+                "distro_fixed_cves": distro_fixed[:500],
                 **_vulnerability_totals(vulns),
                 "cve_last_manual_scan": datetime.utcnow(),
                 "cve_last_checked_at": datetime.utcnow(),
@@ -1769,6 +2006,9 @@ def list_agents():
     with db_lock:
         agents = list(mongo.db.agents.find({}, {"_id": 0, "log_tail": 0, "notify_known": 0}))
     for a in agents:
+        a["agent_key_state"] = _agent_key_state(a)
+        a.pop("agent_key", None)
+    for a in agents:
         totals = _vulnerability_totals(a.get("vulnerabilities"))
         a.update(totals)
         if a.get("cve_scan_status") not in ("complete", "deferred"):
@@ -1785,6 +2025,8 @@ def get_agent(hostname):
         agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "log_tail": 0, "notify_known": 0})
     if not agent:
         return {"error": "Agent not found"}, 404
+    agent["agent_key_state"] = _agent_key_state(agent)
+    agent.pop("agent_key", None)
     totals = _vulnerability_totals(agent.get("vulnerabilities"))
     agent.update(totals)
     if agent.get("cve_scan_status") not in ("complete", "deferred"):
@@ -1822,7 +2064,8 @@ def agent_history(hostname):
 @require_role("admin", "deployment", "inspection_logs", "codir")
 def agent_inventory(hostname):
     """Fiche complète : inventaire courant et sauvegardes/écarts récents."""
-    agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "log_tail": 0, "notify_known": 0})
+    agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "log_tail": 0, "notify_known": 0,
+                                                             "agent_key": 0})
     if not agent:
         return {"error": "Agent not found"}, 404
     history = list(mongo.db.agent_reports.find(
@@ -1878,7 +2121,7 @@ def remove_suppression(hostname):
 def agent_software(hostname):
     """Retourne la liste enrichie des logiciels de l'agent avec les CVE associées."""
     with db_lock:
-        agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "notify_known": 0})
+        agent = mongo.db.agents.find_one({"hostname": hostname}, {"_id": 0, "notify_known": 0, "agent_key": 0})
     if not agent:
         return {"error": "Agent not found"}, 404
 
@@ -2717,7 +2960,8 @@ def list_servers():
     """List all agents with IPs, OS, online status and subnet grouping.
     Docker IPs (172.16-31.x.x) are already filtered when agents report in."""
     with db_lock:
-        agents = list(mongo.db.agents.find({}, {"_id": 0, "software": 0, "log_tail": 0, "notify_known": 0}))
+        agents = list(mongo.db.agents.find({}, {"_id": 0, "software": 0, "log_tail": 0, "notify_known": 0,
+                                                "agent_key": 0}))
         disabled_links = {d.get("key") for d in mongo.db.network_link_overrides.find(
             {"disabled": True}, {"_id": 0, "key": 1})}
         internal_ips: dict = {}   # hostname -> IP déclarées internes (Docker, virtualisation…)
@@ -3810,6 +4054,7 @@ def _enrich_with_cves(event: dict, hot: list) -> dict:
 
 @app.route('/api/agents/<hostname>/watchlist', methods=['GET'])
 @require_agent_token
+@require_agent_identity
 def agent_watchlist(hostname):
     """Configuration de surveillance de l'agent + logiciels de la machine à surveiller."""
     enabled = _monitoring_enabled()
@@ -3824,6 +4069,7 @@ def agent_watchlist(hostname):
 
 @app.route('/api/agents/<hostname>/events', methods=['POST'])
 @require_agent_token
+@require_agent_identity
 def agent_security_events(hostname):
     """Déclencheurs de surveillance détectés par l'agent."""
     data = request.get_json(silent=True) or {}
@@ -3978,6 +4224,7 @@ def _yara_bundle() -> dict:
 
 @app.route('/api/agents/<hostname>/yara-rules', methods=['GET'])
 @require_agent_token
+@require_agent_identity
 def agent_yara_rules(hostname):
     if not _monitoring_enabled():
         return jsonify({"version": "disabled", "rulesets": []})

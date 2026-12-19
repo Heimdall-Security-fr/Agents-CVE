@@ -149,5 +149,94 @@ class AgentUpdateUrlTests(_DbTestCase):
         self.assertEqual(url, "https://heimdall.example.com/api/download/agent/windows/exe")
 
 
+class AgentKeyTests(_DbTestCase):
+    """Clé propre à chaque machine : une machine compromise qui connaît le jeton
+    commun ne doit pas pouvoir parler au nom d'une autre."""
+    TOKEN = {"x-agent-token": main_server.AGENT_AUTH_TOKEN}
+
+    def report(self, key=None, enroll=True, hostname="srv-web"):
+        headers = dict(self.TOKEN)
+        if enroll:
+            headers["x-agent-enroll"] = "1"
+        if key:
+            headers["x-agent-key"] = key
+        with patch.object(main_server, "correlate_vulnerabilities", return_value=([], True)):
+            return self.client.post("/api/agents/report", headers=headers,
+                                    json={"hostname": hostname, "software": [{"product": "x", "version": "1"}]})
+
+    def heartbeat(self, key=None, hostname="srv-web"):
+        headers = dict(self.TOKEN, **({"x-agent-key": key} if key else {}))
+        return self.client.post(f"/api/agents/{hostname}/heartbeat", headers=headers, json={})
+
+    def enroll(self):
+        r = self.report()
+        self.assertEqual(r.status_code, 200)
+        key = r.get_json()["agent_key"]
+        self.assertEqual(self.report(key=key).status_code, 200)      # 1re utilisation : activée
+        return key
+
+    def test_key_is_issued_then_enforced(self):
+        key = self.enroll()
+        self.assertEqual(main_server._agent_key_state(self.db.agents.find_one({"hostname": "srv-web"})), "active")
+        self.assertEqual(self.heartbeat(key).status_code, 200)
+        r = self.heartbeat()                                   # autre machine, jeton commun seul
+        self.assertEqual(r.status_code, 401)
+        self.assertEqual(r.get_json()["error"], "agent_key_required")
+        self.assertEqual(self.heartbeat("mauvaise-cle").get_json()["error"], "agent_key_invalid")
+        self.assertEqual(self.report(key=None).status_code, 401)
+        self.assertNotIn("agent_key", self.report(key=key).get_json())   # pas de nouvelle clé
+
+    def test_lost_key_before_first_use_does_not_lock_the_agent_out(self):
+        first = self.report().get_json()["agent_key"]          # réponse perdue côté agent
+        second = self.report().get_json()["agent_key"]         # l'agent redemande
+        self.assertNotEqual(first, second)
+        r = self.report(key=first)                             # ancienne clé : pas bloqué…
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(main_server._agent_key_state(self.db.agents.find_one({"hostname": "srv-web"})), "pending")
+        third = r.get_json()["agent_key"]                      # …et une nouvelle clé lui est remise
+        self.assertEqual(self.report(key=third).status_code, 200)
+        self.assertEqual(main_server._agent_key_state(self.db.agents.find_one({"hostname": "srv-web"})), "active")
+
+    def test_old_agents_without_enrollment_keep_working(self):
+        r = self.report(enroll=False)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("agent_key", r.get_json())
+        self.assertEqual(self.heartbeat().status_code, 200)
+
+    def test_admin_reset_allows_re_enrollment_after_reinstall(self):
+        self.enroll()
+        admin = main_server._create_dashboard_token({"_id": "a", "email": "a@b.c", "role": "admin"})
+        viewer = main_server._create_dashboard_token({"_id": "v", "email": "v@b.c", "role": "codir"})
+        self.assertEqual(self.client.post("/api/agents/srv-web/reset-key",
+                                          headers={"Authorization": "Bearer " + viewer}).status_code, 403)
+        self.assertEqual(self.client.post("/api/agents/srv-web/reset-key",
+                                          headers={"Authorization": "Bearer " + admin}).status_code, 200)
+        r = self.report()                                       # machine réinstallée, sans clé
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("agent_key", r.get_json())
+
+    def test_dashboard_sees_the_state_never_the_hash(self):
+        self.enroll()
+        token = main_server._create_dashboard_token({"_id": "a", "email": "a@b.c", "role": "admin"})
+        auth = {"Authorization": "Bearer " + token}
+        listed = self.client.get("/api/agents", headers=auth).get_json()[0]
+        self.assertEqual(listed["agent_key_state"], "active")
+        self.assertNotIn("agent_key", listed)
+        for path in ("/api/agents/srv-web", "/api/agents/srv-web/inventory", "/api/agents/srv-web/software"):
+            body = self.client.get(path, headers=auth).get_data(as_text=True)
+            self.assertNotIn("pending_hash", body, path)
+            self.assertNotIn('"hash"', body, path)
+
+    def test_each_machine_has_its_own_key(self):
+        key_a = self.enroll()
+        r = self.report(key=key_a, hostname="srv-db")           # la clé de A ne vaut rien pour B
+        self.assertEqual(r.status_code, 200)                    # B n'a pas encore de clé : accepté…
+        self.assertIn("agent_key", r.get_json())                # …et reçoit la sienne
+        key_b = r.get_json()["agent_key"]
+        self.assertNotEqual(key_a, key_b)
+        self.assertEqual(self.heartbeat(key_b).status_code, 401)    # A protégée contre la clé de B
+        self.assertEqual(self.heartbeat(key_b, hostname="srv-db").status_code, 200)
+
+
 if __name__ == "__main__":
     unittest.main()

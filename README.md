@@ -142,6 +142,8 @@ s'auto-mettent à jour sur la version exposée par le serveur.
 | `CVE_API_KEY`            | _(vide)_                   | Clé API CVE nominative — **obligatoire** pour la corrélation de vulnérabilités (sans elle, aucun appel à l'API, 0 vulnérabilité détectée) ; chaque logiciel analysé consomme 1 crédit |
 | `CVE_DAILY_QUERY_BUDGET` | `0` (désactivé)            | Plafond local facultatif de requêtes CVE par jour pour ce serveur. Désactivé par défaut : la limite est celle du compte (quota journalier du plan, puis crédits). Un même produit n'est interrogé qu'une fois par 24 h, quel que soit le nombre de postes |
 | `MAX_CVES_PER_SOFTWARE`  | `50`                       | Nombre maximal de CVE conservées par logiciel (100 max) |
+| `OSV_DISTRO_CHECK`       | `1` (activé)               | Masque les CVE que Debian/Ubuntu ont corrigées sans changer la version d'origine du logiciel (rétroportage), d'après les données de sécurité des distributions publiées par OSV.dev. Le serveur doit pouvoir joindre `api.osv.dev` (HTTPS) ; sinon, ou avec `0`, toutes les CVE restent affichées. Les CVE masquées sont listées dans `distro_fixed_cves` de chaque machine |
+| `SERVER_THREADS`         | `16`                       | Nombre de requêtes traitées en parallèle par le serveur (waitress) |
 | `AI_TIMEOUT_SECONDS`     | `60`                       | Délai maximal d'une réponse de l'assistant IA (10 à 120 s) |
 | `AI_PROVIDER`            | _(vide)_                   | Assistant : `openai_compatible`, `anthropic` ou `ollama` |
 | `AI_BASE_URL`            | selon le fournisseur       | URL de l'API ou passerelle IA (Ollama : `http://ollama:11434`) |
@@ -296,6 +298,10 @@ par la CI avec l'icône Heimdall. Pour le compiler vous-même (PowerShell admin)
 ```
 
 ### c. Linux / macOS 🐧🍎
+
+**Python requis : 3.7 ou plus récent** (Ubuntu 20.04+, Debian 10+, macOS avec Python 3).
+Sur Rocky/Alma/RHEL 8, le `python3` par défaut est en 3.6 : installez `python39`
+(`dnf install python39`) et lancez l'agent avec `python3.9`.
 
 **Installation recommandée (une commande).** Copiez-la depuis la page *Déploiement*, où le
 serveur, le port et la clé sont déjà remplis. Sinon, dans un terminal, en remplaçant
@@ -534,6 +540,18 @@ la page de connexion et la création du premier administrateur sont publiques
 (`/api/config`, `/api/auth/setup-status`, `/api/auth/setup`, `/api/auth/login`).
 Le test `server/test_api_security.py` échoue si une nouvelle route oublie sa protection.
 
+- **Clé propre à chaque machine.** Le jeton agent est commun au parc. Pour qu'une
+  machine compromise ne puisse pas envoyer de rapports au nom d'une autre, chaque
+  agent récent reçoit à son premier rapport une clé qui lui est propre. Dès qu'il
+  l'a utilisée une fois, elle devient obligatoire pour ce nom de machine.
+  Elle est conservée hors du dossier d'installation, pour survivre à une
+  réinstallation : `/var/lib/heimdall-agent/agent.key` (Linux),
+  `/Library/Application Support/HeimdallAgent/agent.key` (macOS),
+  `%ProgramData%\HeimdallAgent\agent.key` (Windows).
+  Si une machine est réinstallée de zéro ou remplacée, ses rapports sont refusés
+  (« clé refusée » dans ses logs) : un admin clique sur **réinitialiser** à côté de
+  son nom, page *Serveurs*, et l'agent reçoit une nouvelle clé au rapport suivant.
+  Les agents plus anciens continuent de fonctionner avec le seul jeton commun.
 - Ajouter ou retirer une exception de CVE (`/api/agents/<hôte>/suppress`) est réservé
   au rôle admin : le jeton agent est commun à toutes les machines, une machine
   compromise ne doit pas pouvoir masquer des CVE.

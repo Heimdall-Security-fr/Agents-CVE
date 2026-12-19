@@ -1136,7 +1136,8 @@ function renderServers() {
       const verBadge = s.agent_up_to_date === true  ? ' <span class="badge badge-green" style="font-size:9px" title="Agent à jour">à jour</span>'
                       : s.agent_up_to_date === false ? ' <span class="badge badge-orange" style="font-size:9px" title="Une version plus récente est disponible">en retard</span>'
                       : '';
-      const logsBtn = ' <a href="#" onclick="openAgentLogs(\''+esc(s.hostname).replace(/'/g,"\\'")+'\');return false" title="Voir les logs de cet agent (débogage)" style="font-size:9px;color:var(--accent-2)">📄 logs</a>';
+      const logsBtn = ' <a href="#" onclick="openAgentLogs(\''+esc(s.hostname).replace(/'/g,"\\'")+'\');return false" title="Voir les logs de cet agent (débogage)" style="font-size:9px;color:var(--accent-2)">📄 logs</a>'
+        + agentKeyBadge(s);
       const hostLine = '<span class="dot '+(s.online?'dot-green':'dot-red')+'"></span>'
         + '<strong class="code" style="background:none;font-size:13px">'+esc(s.hostname)+'</strong>'
         + (s.agent_version
@@ -1449,6 +1450,33 @@ async function startCveRescan() {
     toast(err.message, 'err');
     btn.disabled = false;
   }
+}
+
+/* Clé propre à chaque machine : état + réinitialisation (admin) */
+function agentKeyBadge(s) {
+  var st = s.agent_key_state || 'none';
+  var label = st === 'active' ? '🔑 clé' : (st === 'pending' ? '🔑 en attente' : '');
+  var title = st === 'active'
+      ? 'Cette machine a sa propre clé : une autre machine ne peut pas envoyer de rapports en son nom.'
+      : (st === 'pending' ? 'Clé délivrée, pas encore utilisée par l’agent.'
+                          : 'Agent sans clé propre (ancienne version) : protégé par le seul jeton commun.');
+  var html = label ? ' <span class="badge badge-gray" style="font-size:9px" title="'+esc(title)+'">'+label+'</span>' : '';
+  if (st !== 'none' && _isAdmin()) {
+    html += ' <a href="#" onclick="event.stopPropagation();resetAgentKey(\''+esc(s.hostname).replace(/'/g,"\\'")+'\');return false" '
+         +  'title="À utiliser après une réinstallation ou un remplacement de la machine" style="font-size:9px;color:var(--accent-2)">réinitialiser</a>';
+  }
+  return html;
+}
+
+async function resetAgentKey(hostname) {
+  if (!confirm('Réinitialiser la clé de « '+hostname+' » ?\n\nÀ faire après une réinstallation ou un remplacement de la machine : '
+             + 'au prochain rapport, l’agent recevra une nouvelle clé. Entre-temps, n’importe quelle machine connaissant '
+             + 'le jeton commun peut se présenter sous ce nom.')) return;
+  try {
+    await api('/api/agents/' + encodeURIComponent(hostname) + '/reset-key', { method: 'POST' });
+    toast('Clé de '+hostname+' réinitialisée.', 'ok');
+    loadServers();
+  } catch (err) { toast(err.message, 'err'); }
 }
 
 async function startHostCveRescan(hostname) {

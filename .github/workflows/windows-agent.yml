@@ -41,20 +41,6 @@ jobs:
           path: published-HeimdallAgent.exe
           retention-days: 7
 
-  diag:
-    name: Diagnostic Wine (Ubuntu 26.04, temporaire)
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    steps:
-      - run: |
-          uname -a; docker version --format '{{.Server.Version}}'; cat /etc/os-release | head -2
-          docker pull -q tobix/pywine:3.12
-          echo "== défaut";            docker run --rm tobix/pywine:3.12 wine --version 2>&1 | grep -v fixme | tail -2
-          echo "== seccomp=unconfined"; docker run --rm --security-opt seccomp=unconfined tobix/pywine:3.12 wine --version 2>&1 | grep -v fixme | tail -2
-          echo "== apparmor=unconfined"; docker run --rm --security-opt apparmor=unconfined tobix/pywine:3.12 wine --version 2>&1 | grep -v fixme | tail -2
-          echo "== privileged";        docker run --rm --privileged tobix/pywine:3.12 wine --version 2>&1 | grep -v fixme | tail -2
-          echo "== strace socket";     docker run --rm --security-opt seccomp=unconfined tobix/pywine:3.12 sh -c 'apt-get -qq update >/dev/null 2>&1; apt-get -qq install -y strace >/dev/null 2>&1; strace -f -e trace=socket,socketpair wine --version 2>&1 | grep -E "socket|ENOSYS" | head -5'
-
   build:
     name: Construction (étage win-builder de server/Dockerfile)
     # Ubuntu 26.04 (ubuntu-latest) refuse les sockets de Wine dans Docker

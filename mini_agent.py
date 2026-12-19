@@ -14,6 +14,10 @@ Fonctionnalités :
   - --uninstall : désinstalle proprement (stop service, suppression unit,
     suppression de /opt/heimdall-agent ou ~/Library/LaunchAgents/...).
 """
+# Annotations non évaluées au chargement : l'agent doit démarrer avec le Python
+# des distributions encore courantes (Ubuntu 20.04 = 3.8, Debian 11 = 3.9).
+# Minimum : Python 3.7.
+from __future__ import annotations
 import configparser
 import platform
 import re
@@ -118,11 +122,20 @@ def _run_package_manager(cmd):
 
 def get_software_linux():
     packages = []
-    out = _run_package_manager(['dpkg-query', '-W', '-f=${Package}\t${Version}\n'])
+    # Paquet source et sa version : c'est sous ce nom que Debian/Ubuntu publient leurs
+    # correctifs (ex. paquet « libssl3 », source « openssl »).
+    out = _run_package_manager(['dpkg-query', '-W',
+                                '-f=${Package}\t${Version}\t${source:Package}\t${source:Version}\n'])
     for line in (out or "").splitlines():
         parts = line.split('\t')
-        if len(parts) == 2:
-            packages.append({"vendor": parts[0], "product": parts[0], "version": parts[1].strip()})
+        if len(parts) >= 2 and parts[0]:
+            pkg = {"vendor": parts[0], "product": parts[0], "version": parts[1].strip()}
+            if len(parts) >= 4:
+                if parts[2].strip() and parts[2].strip() != parts[0]:
+                    pkg["source"] = parts[2].strip()
+                if parts[3].strip() and parts[3].strip() != pkg["version"]:
+                    pkg["source_version"] = parts[3].strip()
+            packages.append(pkg)
 
     if not packages:
         out = _run_package_manager(['rpm', '-qa', '--queryformat', '%{NAME}\t%{VERSION}\n'])
@@ -231,6 +244,19 @@ def get_software_windows():
     except Exception:
         pass
     return packages
+
+def read_os_release(path="/etc/os-release"):
+    """Distribution Linux (id, version) : le serveur s'en sert pour vérifier les
+    correctifs publiés par Debian/Ubuntu. None hors Linux ou si illisible."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            fields = dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except OSError:
+        return None
+    clean = {k: v.strip().strip('"').strip("'") for k, v in fields.items()}
+    return {"id": clean.get("ID", ""), "version_id": clean.get("VERSION_ID", ""),
+            "version": clean.get("VERSION", "")}
+
 
 def collect_software():
     system = platform.system()
@@ -1996,11 +2022,70 @@ def _tls_verify(config) -> bool:
             pass
     return verify
 
+# ─── Clé propre à cette machine ───────────────────────────────────────────────
+# Délivrée par le serveur au premier rapport : avec elle, une autre machine qui
+# connaît le jeton commun ne peut plus envoyer de rapports au nom de celle-ci.
+# Conservée hors du dossier d'installation pour survivre à une réinstallation.
+def _agent_key_path() -> str:
+    if platform.system() == "Windows":
+        base = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "HeimdallAgent")
+    elif hasattr(os, "geteuid") and os.geteuid() == 0:
+        base = ("/Library/Application Support/HeimdallAgent" if platform.system() == "Darwin"
+                else "/var/lib/heimdall-agent")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".heimdall-agent")
+    return os.path.join(base, "agent.key")
+
+
+def _read_agent_key() -> str:
+    try:
+        with open(_agent_key_path(), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _save_agent_key(key: str) -> bool:
+    """Écriture atomique, lisible par le seul propriétaire. En cas d'échec, le
+    serveur garde la clé « en attente » et en redonnera une au rapport suivant."""
+    path = _agent_key_path()
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(key)
+        os.replace(tmp, path)
+        logger.info(f"Clé propre de la machine enregistrée ({path})")
+        return True
+    except OSError as e:
+        logger.warning(f"Clé de la machine non enregistrée ({path}) : {e}")
+        return False
+
+
 def _agent_headers(config) -> dict:
     token = config.get("main_server", "token", fallback="")
     if len(token) < 32:
         raise ValueError("agent.conf must contain a 32+ character main_server token")
-    return {"x-agent-token": token}
+    headers = {"x-agent-token": token, "x-agent-enroll": "1"}
+    key = _read_agent_key()
+    if key:
+        headers["x-agent-key"] = key
+    return headers
+
+
+def _log_agent_key_refusal(response) -> bool:
+    """True (et message clair) si le serveur refuse la clé de cette machine."""
+    try:
+        err = (response.json() or {}).get("error", "")
+    except ValueError:
+        return False
+    if err in ("agent_key_required", "agent_key_invalid"):
+        logger.error("Le serveur refuse la clé de cette machine (%s). Après une réinstallation "
+                     "ou si deux machines portent le même nom, un admin doit réinitialiser la "
+                     "clé depuis le dashboard (page Serveurs). Fichier : %s", err, _agent_key_path())
+        return True
+    return False
 
 # ─── Envoi du rapport (avec retry/backoff) ───────────────────────────────────
 def _build_payload(config, software_list, open_ports) -> dict:
@@ -2015,6 +2100,7 @@ def _build_payload(config, software_list, open_ports) -> dict:
     return {
         "hostname":      platform.node(),
         "os":            platform.system(),
+        "distro":        read_os_release() if platform.system() == "Linux" else None,
         "release":       platform.release(),
         "os_build":      platform.version(),
         "agent_version": AGENT_VERSION,
@@ -2048,6 +2134,8 @@ def send_report(config, software_list, open_ports, max_attempts: int = 6) -> dic
                                  verify=_tls_verify(config))
             resp.raise_for_status()
             data = resp.json()
+            if isinstance(data, dict) and data.get("agent_key"):
+                _save_agent_key(str(data.pop("agent_key")))
             # L'agent se limite à transmettre l'inventaire. La corrélation CVE
             # et les éventuelles alertes sont centralisées sur le serveur.
             logger.info("✅ Rapport envoyé au serveur pour analyse.")
@@ -2063,7 +2151,8 @@ def send_report(config, software_list, open_ports, max_attempts: int = 6) -> dic
             if 500 <= code < 600:
                 logger.warning(f"HTTP {code} — retry dans {delay}s…")
             else:
-                logger.error(f"HTTP {code}: {e.response.text} — abandon (vérifiez le token/la configuration)")
+                if not _log_agent_key_refusal(e.response):
+                    logger.error(f"HTTP {code}: {e.response.text} — abandon (vérifiez le token/la configuration)")
                 return None
         except Exception as e:
             logger.error(f"Erreur inattendue: {e}")
