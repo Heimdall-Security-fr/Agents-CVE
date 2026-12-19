@@ -1,54 +1,41 @@
 # ── Stage 1 : Cross-compile HeimdallAgent.exe via Wine + PyInstaller ─────────
-FROM cdrx/pyinstaller-windows:python3 AS win-builder
-
+# Exe Windows : Python 3.12 (Windows, 64 bits) sous Wine + PyInstaller 6.
+# L'ancienne image cdrx/pyinstaller-windows (Python 3.7, PyInstaller 5, plus
+# maintenue) produisait un exe que Defender classait en cheval de Troie, et
+# limitait le code de l'agent à la syntaxe Python 3.7.
+# Versions figées : ce sont celles construites et testées sur un vrai Windows par
+# .github/workflows/windows-agent.yml (démarrage, service SYSTEM, Defender).
+# Python 3.12 demande Windows 8.1 / Server 2012 R2 ou plus récent.
+FROM tobix/pywine:3.12 AS win-builder
 WORKDIR /src
-COPY windows_agent_tray.py .
+RUN wine python -m pip install --disable-pip-version-check --no-cache-dir --quiet \
+        "pyinstaller==6.22.3" "requests==2.34.2" "pillow==13.0.0" "pystray==0.19.5" \
+    && (wine python -m pip install --disable-pip-version-check --no-cache-dir --quiet \
+            --only-binary=:all: "yara-python==4.5.4" \
+        || echo "AVERTISSEMENT : yara-python indisponible, agent Windows sans analyse YARA") \
+    && wine python -c "import pystray, PIL.Image, PIL.ImageDraw, requests, tkinter; print('deps OK')"
+COPY windows_agent_tray.py make_icon.py VERSION ./
 COPY server/static/heimdall-logo.png .
-COPY make_icon.py .
-COPY VERSION .
-
-# Version de l'agent : AGENT_VERSION (build-arg de la CI, ex. 1.0.57) si valide, sinon
-# le contenu de VERSION. Elle est écrite dans l'exe : c'est ce qui permet aux agents
-# déjà installés de détecter qu'une version plus récente est disponible.
 ARG AGENT_VERSION=""
 RUN V="$AGENT_VERSION"; \
     printf '%s' "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || V="$(tr -d ' \r\n' < VERSION)"; \
     sed -i "s/^AGENT_VERSION = \"[^\"]*\"/AGENT_VERSION = \"${V}\"/" windows_agent_tray.py; \
     grep -q "^AGENT_VERSION = \"${V}\"" windows_agent_tray.py && echo "Agent Windows version ${V}"
-
-RUN pip install --quiet "requests" "pillow" "pystray>=0.19.5" "pyinstaller>=5.13"
-
-# Analyse YARA de la surveillance (facultative) : 4.5.1 est la dernière version publiée en
-# paquet Windows précompilé pour le Python 3.7 de cette image. Un échec n'arrête pas le
-# build : l'agent fonctionne alors sans YARA (le reste de la surveillance est inchangé).
-RUN (pip install --quiet --only-binary=:all: "yara-python==4.5.1" \
-     && wine python -c "import yara; print('yara', yara.__version__)") \
-    || echo "AVERTISSEMENT : yara-python indisponible, agent Windows sans analyse YARA"
-
-# Vérifie que les dépendances clés sont bien importables sous Wine/Python Windows
-RUN wine python -c "import pystray, PIL, PIL.Image, PIL.ImageDraw, requests; print('deps OK')"
-
-# Icône de l'exe (Explorateur, barre des tâches) : sans --icon, PyInstaller met la sienne
 RUN wine python make_icon.py heimdall-logo.png heimdall.ico && test -s heimdall.ico
-
-RUN pyinstaller \
+# Exe unique (--onefile) : c'est le format que la mise à jour automatique et le
+# script d'installation remplacent.
+RUN wine pyinstaller --noconfirm --clean \
     --onefile \
     --windowed \
     --name HeimdallAgent \
     --icon heimdall.ico \
     --hidden-import pystray._win32 \
-    --hidden-import PIL \
-    --hidden-import PIL.Image \
-    --hidden-import PIL.ImageDraw \
-    --hidden-import tkinter \
-    --hidden-import tkinter.messagebox \
     --hidden-import yara \
     --collect-all pystray \
-    --collect-all PIL \
     --add-data "heimdall-logo.png;." \
-    windows_agent_tray.py
+    windows_agent_tray.py \
+    && test -s dist/HeimdallAgent.exe
 
-# ── Stage 2 : Serveur agent (embarque l'exe compilé) ──────────────────────────────────
 FROM python:3.11-slim
 
 WORKDIR /app

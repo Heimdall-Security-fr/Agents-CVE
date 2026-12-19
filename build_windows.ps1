@@ -11,7 +11,7 @@ Write-Host "============================================" -ForegroundColor Cyan
 # ── 1. Vérifier Python ──────────────────────────────────────
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     Write-Host "❌ Python introuvable. Installation via winget..." -ForegroundColor Yellow
-    winget install Python.Python.3.11 --silent --accept-source-agreements --accept-package-agreements
+    winget install Python.Python.3.12 --silent --accept-source-agreements --accept-package-agreements
     $env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "Machine")
 }
 
@@ -20,9 +20,11 @@ Write-Host "✅ $pyVer" -ForegroundColor Green
 
 # ── 2. Installer les dépendances ────────────────────────────
 Write-Host "`n📦  Installation des dépendances..." -ForegroundColor Cyan
-pip install --quiet requests pystray pillow pyinstaller
+# Mêmes versions que la construction officielle (server/Dockerfile) et que le test sur
+# un vrai Windows (.github/workflows/windows-agent.yml) ; Python 3.12 recommandé.
+pip install --quiet "pyinstaller==6.22.3" "requests==2.34.2" "pillow==13.0.0" "pystray==0.19.5"
 # Analyse YARA de la surveillance : facultative, l'agent fonctionne sans
-pip install --quiet --only-binary=:all: yara-python
+pip install --quiet --only-binary=:all: "yara-python==4.5.4"
 if ($LASTEXITCODE -ne 0) { Write-Host "⚠ yara-python indisponible : agent sans analyse YARA" -ForegroundColor Yellow }
 
 # ── 3. Logo + icône .ico générée depuis le logo Heimdall ─────
@@ -43,12 +45,13 @@ pyinstaller `
     --windowed `
     --name "HeimdallAgent" `
     --icon "heimdall.ico" `
-    --add-data "agent.conf;." `
     --add-data "heimdall-logo.png;." `
     --hidden-import "pystray._win32" `
-    --hidden-import "PIL._imaging" `
     --hidden-import "yara" `
+    --collect-all "pystray" `
     windows_agent_tray.py
+# agent.conf n'est PAS embarqué : il contient le jeton du serveur et l'exe est
+# distribué à tous les postes. L'agent lit agent.conf placé à côté de l'exe.
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "❌ Échec de la compilation." -ForegroundColor Red

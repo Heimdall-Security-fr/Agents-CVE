@@ -5,6 +5,8 @@
 # Objectifs : vérifier que l'exe démarre (--selftest), mesurer si Defender le signale,
 # comparer avec l'exe actuellement publié, et fournir l'exe construit en téléchargement
 # (artefact) pour le tester sur un poste.
+# L'exe testé est construit par l'étage win-builder de server/Dockerfile (Wine,
+# Python 3.12, PyInstaller 6, exe unique) : exactement celui que Gitea publie.
 name: Agent Windows
 
 on:
@@ -13,6 +15,7 @@ on:
     paths:
       - windows_agent_tray.py
       - make_icon.py
+      - server/Dockerfile
       - server/static/heimdall-logo.png
       - .github/workflows/windows-agent.yml
   workflow_dispatch: {}
@@ -38,38 +41,40 @@ jobs:
           path: published-HeimdallAgent.exe
           retention-days: 7
 
-  windows:
-    name: Build, démarrage et Defender
-    runs-on: windows-latest
-    needs: published
+  build:
+    name: Construction (étage win-builder de server/Dockerfile)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Numéro de version (même calcul que la publication Gitea)
+      - name: Construire l'exe comme Gitea
         run: |
-          $v = "1.1.$(git rev-list --count HEAD)"
-          (Get-Content windows_agent_tray.py -Raw -Encoding utf8) -replace '(?m)^AGENT_VERSION = "[^"]*"', "AGENT_VERSION = `"$v`"" |
-            Set-Content windows_agent_tray.py -Encoding utf8 -NoNewline
-          Select-String -Path windows_agent_tray.py -Pattern '^AGENT_VERSION = ' | ForEach-Object { $_.Line }
-          if (-not (Select-String -Path windows_agent_tray.py -Pattern "^AGENT_VERSION = `"$v`"" -Quiet)) { exit 1 }
-      - uses: actions/setup-python@v5
+          v="1.1.$(git rev-list --count HEAD)"      # même calcul que la publication Gitea
+          docker build -f server/Dockerfile --target win-builder --build-arg AGENT_VERSION="$v" -t winbuild .
+          id=$(docker create winbuild)
+          mkdir -p dist
+          docker cp "$id:/src/dist/HeimdallAgent.exe" dist/HeimdallAgent.exe
+          docker rm "$id" >/dev/null
+          ls -la dist; sha256sum dist/HeimdallAgent.exe
+      - uses: actions/upload-artifact@v4
         with:
-          python-version: "3.12"
-      - name: Dépendances
-        run: >
-          python -m pip install --disable-pip-version-check --quiet
-          "pyinstaller==6.22.3" "requests==2.34.2" "pillow==13.0.0" "pystray==0.19.5" "yara-python==4.5.4"
-      - name: Icône
-        run: python make_icon.py server/static/heimdall-logo.png heimdall.ico
-      - name: Construction (dossier, sans auto-extraction dans %TEMP%)
-        run: >
-          pyinstaller --noconfirm --clean --onedir --windowed --name HeimdallAgent --icon heimdall.ico
-          --hidden-import pystray._win32 --hidden-import yara --collect-all pystray
-          --add-data "server/static/heimdall-logo.png;." windows_agent_tray.py
+          name: built-exe
+          path: dist/HeimdallAgent.exe
+          retention-days: 7
+
+  windows:
+    name: Démarrage, service et Defender (vrai Windows)
+    runs-on: windows-latest
+    needs: [published, build]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: built-exe
+          path: dist
       - name: Démarrage réel (--selftest)
         run: |
-          $p = Start-Process -FilePath dist\HeimdallAgent\HeimdallAgent.exe -ArgumentList "--selftest" -Wait -PassThru
+          $p = Start-Process -FilePath dist\HeimdallAgent.exe -ArgumentList "--selftest" -Wait -PassThru
           "Code de sortie : $($p.ExitCode)"
           if ($p.ExitCode -ne 0) {
             Get-Content "$env:USERPROFILE\Desktop\heimdall-crash.log" -ErrorAction SilentlyContinue
@@ -83,8 +88,8 @@ jobs:
           host = 127.0.0.1
           port = 4000
           token = $('a' * 40)
-          "@ | Set-Content dist\HeimdallAgent\agent.conf -Encoding utf8
-          $exe = "dist\HeimdallAgent\HeimdallAgent.exe"
+          "@ | Set-Content dist\agent.conf -Encoding utf8
+          $exe = "dist\HeimdallAgent.exe"
           $i = Start-Process -FilePath $exe -ArgumentList "--service-install","--silent" -Wait -PassThru
           "install exit=$($i.ExitCode)"
           if ($i.ExitCode -ne 0) { Get-Content "$env:ProgramData\HeimdallAgent\agent.log" -Tail 30 -EA SilentlyContinue; exit 1 }
@@ -118,7 +123,7 @@ jobs:
           Get-MpComputerStatus | Format-List AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, IsTamperProtected, AntivirusSignatureVersion
           Get-MpPreference | Format-List MAPSReporting, SubmitSamplesConsent, CloudBlockLevel
           $summary = @("## Analyse Microsoft Defender", "", "| Fichier | Résultat |", "|---|---|")
-          foreach ($target in @("dist\HeimdallAgent", "published\published-HeimdallAgent.exe")) {
+          foreach ($target in @("dist\HeimdallAgent.exe", "published\published-HeimdallAgent.exe")) {
             $path = (Resolve-Path $target).Path
             $out = & $mp -Scan -ScanType 3 -File $path -DisableRemediation 2>&1 | Out-String
             Write-Host "=== $target (code $LASTEXITCODE)"; Write-Host $out
@@ -132,5 +137,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: HeimdallAgent-windows
-          path: dist/HeimdallAgent
+          path: dist/HeimdallAgent.exe
           retention-days: 14
