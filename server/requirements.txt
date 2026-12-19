@@ -1,6 +1,7 @@
 # Bornes hautes sur la version majeure : une nouvelle majeure (changement d'API)
 # ne doit pas casser l'image Docker sans prévenir ; les correctifs passent toujours.
 Flask>=3.0,<4
+waitress>=3.0,<4
 Flask-PyMongo>=3.0,<4
 flask-cors>=5.0,<7
 pymongo>=4.6,<5

@@ -570,8 +570,9 @@ def cve_block_clear(reason: str = ""):
         _cve_block_state.update(loaded=True, doc=None)
     try:
         mongo.db.settings.delete_one({"_id": "cve_api_block"})
-    except Exception:
-        pass
+    except Exception as e:
+        # Sans cette trace, le blocage réapparaîtrait au redémarrage sans explication.
+        logger.warning("[CVE API] Blocage levé en mémoire mais pas en base : %s", e)
     if had:
         logger.info("[CVE API] Requêtes réautorisées%s.", f" ({reason})" if reason else "")
 
@@ -1089,8 +1090,10 @@ def refresh_cve_from_rss():
             }
             raw_aff = item.findtext('affected_components', '')
             if raw_aff:
-                try: entry['affected_components'] = json.loads(raw_aff)
-                except: pass
+                try:
+                    entry['affected_components'] = json.loads(raw_aff)
+                except ValueError:
+                    logger.debug("[RSS] %s : composants affectés illisibles", cve_id)
             with db_lock:
                 mongo.db.cve_cache.update_one({"id": cve_id}, {"$set": entry}, upsert=True)
             count += 1
@@ -4895,22 +4898,59 @@ def _seed_default_admin():
         except Exception as exc:
             app.logger.error("Impossible de créer le compte admin par défaut : %s", exc)
 
-if __name__ == "__main__":
-    # Créer le compte admin par défaut si la base est vide
+# ─── Fils de fond supervisés ──────────────────────────────────────────────────
+def _supervise(name, target, *args):
+    """Relance `target(*args)` s'il lève (attente 5 s → 5 min). Sans cela, une seule
+    erreur (MongoDB indisponible un instant…) arrêtait le fil jusqu'au redémarrage
+    du serveur, sans que rien ne le signale : plus d'analyse CVE ni de mails."""
+    delay = 5
+    while True:
+        try:
+            target(*args)
+            return
+        except Exception:
+            logger.exception("Fil « %s » interrompu par une erreur — redémarrage dans %s s", name, delay)
+            time.sleep(delay)
+            delay = min(delay * 2, 300)
+
+
+def _spawn(name, target, *args):
+    threading.Thread(target=_supervise, args=(name, target) + args, daemon=True, name=name).start()
+
+
+def _rss_scheduler():
+    """Rafraîchit le cache CVE toutes les 6 h."""
+    while True:
+        time.sleep(6 * 3600)
+        refresh_cve_from_rss()
+
+
+def _start_background_jobs():
     with app.app_context():
-        _seed_default_admin()
+        _seed_default_admin()            # compte admin par défaut si la base est vide
+    _spawn("RssInitial", refresh_cve_from_rss)
+    _spawn("RssScheduler", _rss_scheduler)
+    _spawn("DailyCveScheduler", _daily_cve_scheduler)
+    _spawn("MailScheduler", _mail_scheduler)
 
-    # Charger le cache CVE au démarrage
-    threading.Thread(target=refresh_cve_from_rss, daemon=True).start()
 
-    # Rafraîchir le cache toutes les 6h
-    import time
-    def rss_scheduler():
-        while True:
-            time.sleep(6 * 3600)
-            refresh_cve_from_rss()
-    threading.Thread(target=rss_scheduler, daemon=True).start()
-    threading.Thread(target=_daily_cve_scheduler, daemon=True).start()
-    threading.Thread(target=_mail_scheduler, name="MailScheduler", daemon=True).start()
+def _serve():
+    """Serveur WSGI de production (waitress) : un seul processus, plusieurs fils.
+    Un seul processus est voulu : la limite d'essais de connexion et l'état des
+    analyses CVE sont en mémoire. Le serveur de développement de Flask ne sert
+    qu'en secours, si waitress n'est pas installé."""
+    threads = int(os.getenv("SERVER_THREADS", "16"))
+    try:
+        from waitress import serve
+    except ImportError:
+        logger.warning("waitress absent : serveur de développement Flask (à éviter en production)")
+        app.run(host="0.0.0.0", port=SERVER_PUBLIC_PORT, debug=False, threaded=True)
+        return
+    logger.info(f"Serveur Heimdall sur le port {SERVER_PUBLIC_PORT} ({threads} fils)")
+    serve(app, host="0.0.0.0", port=SERVER_PUBLIC_PORT, threads=threads,
+          ident="heimdall", max_request_body_size=app.config["MAX_CONTENT_LENGTH"] + 64 * 1024)
 
-    app.run(host="0.0.0.0", port=SERVER_PUBLIC_PORT, debug=False)
+
+if __name__ == "__main__":
+    _start_background_jobs()
+    _serve()

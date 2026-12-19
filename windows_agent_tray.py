@@ -517,8 +517,10 @@ def _registry_software():
                             i += 1
                         except OSError:
                             break
-                except Exception:
-                    pass
+                except FileNotFoundError:
+                    pass          # clé absente (ex. pas de WOW6432Node sur 32 bits)
+                except OSError as e:
+                    logger.warning(f"Registre {sub} illisible : {e}")
     except ImportError:
         pass
     return packages
@@ -542,9 +544,17 @@ def _pip_packages():
         pass
     return packages
 
+class InventoryUnavailable(RuntimeError):
+    """Le registre n'a renvoyé aucun logiciel : aucun rapport n'est envoyé, sinon le
+    serveur croirait que tous les logiciels de la machine ont été désinstallés."""
+
+
 def collect_software():
     os_entry = _os_software_entry()
-    return ([os_entry] if os_entry else []) + _registry_software() + _pip_packages()
+    registry = _registry_software()
+    if not registry:
+        raise InventoryUnavailable("aucun logiciel lu dans le registre")
+    return ([os_entry] if os_entry else []) + registry + _pip_packages()
 
 # ─── Scan de ports ────────────────────────────────────────────────────────────
 COMMON_PORTS = [21, 22, 23, 25, 53, 80, 110, 143, 443, 445, 1433, 1521,
@@ -2513,7 +2523,12 @@ def send_report(max_attempts: int = 6):
 
     _set_status("Collecte en cours…")
 
-    software   = collect_software()
+    try:
+        software = collect_software()
+    except InventoryUnavailable as e:
+        logger.error(f"Inventaire illisible, rapport reporté au prochain cycle : {e}")
+        _set_status("⚠️ Inventaire illisible — rapport reporté", connected=None)
+        return None
     open_ports = scan_ports() if do_ports else []
     compliance = _collect_compliance()
     ip_addresses = _get_local_ips()
@@ -2949,7 +2964,8 @@ def _load_service_config():
                 cfg.read(path, encoding="utf-8")
                 if cfg.get("main_server", "token", fallback=""):
                     return cfg
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Configuration {path} illisible, ignorée : {e}")
             continue
     return None
 

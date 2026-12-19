@@ -96,32 +96,40 @@ def load_config():
     return config
 
 # ─── Collecte des logiciels installés ─────────────────────────────────────────
+class InventoryUnavailable(RuntimeError):
+    """La liste des paquets système n'a pas pu être lue : aucun rapport n'est envoyé,
+    sinon le serveur croirait que tous ces logiciels ont été désinstallés."""
+
+
+def _run_package_manager(cmd):
+    """stdout du gestionnaire de paquets ; None s'il n'est pas installé.
+    Lève InventoryUnavailable s'il est présent mais échoue (base verrouillée…)."""
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        return None
+    except subprocess.TimeoutExpired:
+        raise InventoryUnavailable(f"{cmd[0]} ne répond pas (délai dépassé)")
+    if result.returncode != 0:
+        raise InventoryUnavailable(f"{cmd[0]} a échoué (code {result.returncode}) : "
+                                   f"{(result.stderr or '').strip()[:200]}")
+    return result.stdout
+
+
 def get_software_linux():
     packages = []
-    try:
-        result = subprocess.run(
-            ['dpkg-query', '-W', '-f=${Package}\t${Version}\n'],
-            capture_output=True, text=True, timeout=30
-        )
-        for line in result.stdout.splitlines():
-            parts = line.split('\t')
-            if len(parts) == 2:
-                packages.append({"vendor": parts[0], "product": parts[0], "version": parts[1].strip()})
-    except FileNotFoundError:
-        pass
+    out = _run_package_manager(['dpkg-query', '-W', '-f=${Package}\t${Version}\n'])
+    for line in (out or "").splitlines():
+        parts = line.split('\t')
+        if len(parts) == 2:
+            packages.append({"vendor": parts[0], "product": parts[0], "version": parts[1].strip()})
 
     if not packages:
-        try:
-            result = subprocess.run(
-                ['rpm', '-qa', '--queryformat', '%{NAME}\t%{VERSION}\n'],
-                capture_output=True, text=True, timeout=30
-            )
-            for line in result.stdout.splitlines():
-                parts = line.split('\t')
-                if len(parts) == 2:
-                    packages.append({"vendor": parts[0], "product": parts[0], "version": parts[1]})
-        except FileNotFoundError:
-            pass
+        out = _run_package_manager(['rpm', '-qa', '--queryformat', '%{NAME}\t%{VERSION}\n'])
+        for line in (out or "").splitlines():
+            parts = line.split('\t')
+            if len(parts) == 2:
+                packages.append({"vendor": parts[0], "product": parts[0], "version": parts[1]})
 
     try:
         result = subprocess.run(
@@ -181,15 +189,19 @@ def get_software_windows():
                                 ver  = winreg.QueryValueEx(sk, "DisplayVersion")[0]
                                 pub  = ""
                                 try: pub = winreg.QueryValueEx(sk, "Publisher")[0]
-                                except: pass
+                                except OSError: pass
                                 packages.append({"vendor": pub or name, "product": name, "version": ver})
                             except FileNotFoundError:
                                 pass
                             i += 1
                         except OSError:
                             break
-                except Exception:
-                    pass
+                except FileNotFoundError:
+                    pass          # clé absente (ex. pas de WOW6432Node sur 32 bits)
+                except OSError as e:
+                    logger.warning(f"Registre {subkey_path} illisible : {e}")
+        if not packages:
+            raise InventoryUnavailable("aucun logiciel lu dans le registre")
     except ImportError:
         pass
 
@@ -2347,7 +2359,11 @@ def uninstall_agent() -> int:
 # ─── Main ─────────────────────────────────────────────────────────────────────
 def run_once(config, do_port_scan=False):
     logger.info(f"--- Collecte sur {platform.node()} ({platform.system()}) v{AGENT_VERSION} ---")
-    software = collect_software()
+    try:
+        software = collect_software()
+    except InventoryUnavailable as e:
+        logger.error(f"Inventaire illisible, rapport reporté au prochain cycle : {e}")
+        return
     logger.info(f"  {len(software)} logiciels collectés.")
     open_ports = []
     if do_port_scan or config.getboolean("agent", "port_scan", fallback=False):

@@ -89,5 +89,51 @@ class ServiceTaskXmlTests(unittest.TestCase):
         self.assertEqual(root.findtext(".//t:Actions/t:Exec/t:Command", namespaces=ns), r"C:\x & y\a.exe")
 
 
+class InventoryTests(unittest.TestCase):
+    """Un gestionnaire de paquets en échec ne doit jamais produire un inventaire
+    tronqué : le serveur croirait que les logiciels ont été désinstallés."""
+    def setUp(self):
+        ns = _extract(LINUX, {"InventoryUnavailable", "_run_package_manager", "get_software_linux"},
+                      {"sys": __import__("sys")})
+        self.ns = ns
+
+    def fake_run(self, outputs):
+        import subprocess
+
+        def run(cmd, **kw):
+            name = cmd[0]
+            if name not in outputs:
+                if name.endswith("python") or name.endswith("python3") or "python" in name:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                raise FileNotFoundError(name)
+            rc, out = outputs[name]
+            return subprocess.CompletedProcess(cmd, rc, out, "verrou dpkg" if rc else "")
+        return run
+
+    def test_dpkg_packages_are_listed(self):
+        with patch.object(self.ns["subprocess"], "run", self.fake_run({"dpkg-query": (0, "snapd\t2.66.1+22.04\n")})):
+            pkgs = self.ns["get_software_linux"]()
+        self.assertEqual(pkgs[0], {"vendor": "snapd", "product": "snapd", "version": "2.66.1+22.04"})
+
+    def test_failing_dpkg_raises_instead_of_returning_a_partial_inventory(self):
+        with patch.object(self.ns["subprocess"], "run", self.fake_run({"dpkg-query": (2, "")})):
+            with self.assertRaises(self.ns["InventoryUnavailable"]):
+                self.ns["get_software_linux"]()
+
+    def test_rpm_is_used_when_dpkg_is_absent(self):
+        with patch.object(self.ns["subprocess"], "run", self.fake_run({"rpm": (0, "openssl\t3.0.7\n")})):
+            pkgs = self.ns["get_software_linux"]()
+        self.assertEqual(pkgs[0]["product"], "openssl")
+
+
+class WindowsInventoryTests(unittest.TestCase):
+    def test_empty_registry_is_reported_as_unavailable(self):
+        ns = _extract(WINDOWS, {"InventoryUnavailable", "collect_software"},
+                      {"_os_software_entry": lambda: {"product": "Windows 11"},
+                       "_registry_software": lambda: [], "_pip_packages": lambda: []})
+        with self.assertRaises(ns["InventoryUnavailable"]):
+            ns["collect_software"]()
+
+
 if __name__ == "__main__":
     unittest.main()
